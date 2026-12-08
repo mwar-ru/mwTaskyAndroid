@@ -1,0 +1,84 @@
+name: Preserve legacy update channel v0.6.25
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: permanent-legacy-bridge
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: mwar-ru/mwTasky
+      DEST: mwar-ru/mwTaskyAndroid
+      TAG: v0.6.25
+    steps:
+      - name: Copy and verify the original signed release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "$DEST" ]] || { echo 'Wrong repository'; exit 1; }
+          gh api "repos/$SOURCE" > source-repo.json
+          gh api "repos/$DEST" > dest-repo.json
+          gh api "repos/$SOURCE/releases/tags/$TAG" > source.json
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          read=lambda p:json.loads(pathlib.Path(p).read_text())
+          source,dest=read('source-repo.json'),read('dest-repo.json')
+          assert source['full_name']==os.environ['SOURCE'] and dest['full_name']==os.environ['DEST']
+          assert source['id']!=dest['id'] and not source['private'] and not dest['private']
+          release=read('source.json')
+          assert release['tag_name']==os.environ['TAG'] and not release['draft'] and not release['prerelease']
+          names={'mwTaskyAndroid.apk','update.json','SHA256SUMS.txt','mwTaskyAndroid-Windows-x64.exe','SHA256SUMS-windows.txt','mwTaskyAndroid-Linux-x64.AppImage','mwTaskyAndroid-Linux-amd64.deb','SHA256SUMS-linux.txt'}
+          assert {a['name'] for a in release['assets']}==names
+          for a in release['assets']:
+              assert a['state']=='uploaded' and a['size']>0 and re.fullmatch(r'sha256:[0-9a-fA-F]{64}',a.get('digest') or '')
+          PY
+          mkdir assets
+          gh release download "$TAG" --repo "$SOURCE" --dir assets --pattern '*'
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          root=pathlib.Path('assets'); source=json.loads(pathlib.Path('source.json').read_text())
+          assert {p.name for p in root.iterdir()}=={a['name'] for a in source['assets']}
+          for a in source['assets']:
+              p=root/a['name']; assert p.stat().st_size==a['size']
+              with p.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              assert a['digest'].lower()=='sha256:'+digest, a['name']
+          meta=json.loads((root/'update.json').read_text())
+          assert meta['versionName']=='0.6.25' and meta['tag']=='v0.6.25' and meta['apk']=='mwTaskyAndroid.apk' and meta['applicationId']=='ru.mwar.mwtaskyandroid'
+          with (root/'mwTaskyAndroid.apk').open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+          assert meta['sha256'].lower()==digest
+          PY
+          # Never overwrite a published release. Allow a verified draft to be resumed.
+          gh api --paginate --slurp "repos/$DEST/releases?per_page=100" > dest-releases.json
+          python3 - <<'PY'
+          import json,pathlib
+          releases=[r for page in json.loads(pathlib.Path('dest-releases.json').read_text()) for r in page]
+          assert all(r['tag_name']=='v0.6.25' for r in releases), 'Legacy channel must contain only the bridge release'
+          pathlib.Path('exists').write_text('yes' if releases else 'no')
+          PY
+          if [[ "$(cat exists)" == no ]]; then
+            gh release create "$TAG" --repo "$DEST" --target "$GITHUB_SHA" --draft --title 'mwTasky v0.6.25 - permanent upgrade bridge' --notes 'Permanent legacy update channel. Install v0.6.25, then check for updates in mwTasky. Current releases: https://github.com/mwar-ru/mwTasky/releases/latest . The original signed assets are copied without modification.' assets/*
+          fi
+          # GitHub lists draft releases to users with push access. Verify every uploaded asset before exposing it.
+          gh api --paginate --slurp "repos/$DEST/releases?per_page=100" > dest-releases.json
+          python3 - <<'PY'
+          import json,pathlib,os
+          source=json.loads(pathlib.Path('source.json').read_text())
+          releases=[r for page in json.loads(pathlib.Path('dest-releases.json').read_text()) for r in page]
+          assert len(releases)==1 and releases[0]['tag_name']==os.environ['TAG'] and not releases[0]['prerelease']
+          dest=releases[0]
+          def assets(r):return {a['name']:(a['size'],a['digest'].lower()) for a in r['assets'] if a['state']=='uploaded'}
+          assert assets(source)==assets(dest), 'Incomplete draft or checksum mismatch. Inspect the draft; do not publish it.'
+          for a in dest['assets']:
+              assert a['browser_download_url']==f"https://github.com/{os.environ['DEST']}/releases/download/{os.environ['TAG']}/{a['name']}"
+          pathlib.Path('draft').write_text('yes' if dest['draft'] else 'no')
+          PY
+          if [[ "$(cat draft)" == yes ]]; then
+            gh release edit "$TAG" --repo "$DEST" --draft=false --latest
+          fi
+          gh api "repos/$DEST/releases/latest" --jq .tag_name | grep -Fx "$TAG"
+          echo 'Legacy channel verified: v0.6.25, unchanged signed assets.'
