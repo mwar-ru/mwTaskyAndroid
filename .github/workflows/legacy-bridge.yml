@@ -63,22 +63,58 @@ jobs:
           if [[ "$(cat exists)" == no ]]; then
             gh release create "$TAG" --repo "$DEST" --target "$GITHUB_SHA" --draft --title 'mwTasky v0.6.25 - permanent upgrade bridge' --notes 'Permanent legacy update channel. Install v0.6.25, then check for updates in mwTasky. Current releases: https://github.com/mwar-ru/mwTasky/releases/latest . The original signed assets are copied without modification.' assets/*
           fi
-          # GitHub lists draft releases to users with push access. Verify every uploaded asset before exposing it.
+          # Draft assets can use untagged-* URLs. Verify their bytes and metadata,
+          # then verify canonical download URLs only after the release is public.
           gh api --paginate --slurp "repos/$DEST/releases?per_page=100" > dest-releases.json
           python3 - <<'PY'
-          import json,pathlib,os
+          import json,pathlib,os,re
           source=json.loads(pathlib.Path('source.json').read_text())
           releases=[r for page in json.loads(pathlib.Path('dest-releases.json').read_text()) for r in page]
-          assert len(releases)==1 and releases[0]['tag_name']==os.environ['TAG'] and not releases[0]['prerelease']
+          assert len(releases)==1 and releases[0]['tag_name']==os.environ['TAG'] and not releases[0]['prerelease'], 'Expected exactly one bridge release'
           dest=releases[0]
-          def assets(r):return {a['name']:(a['size'],a['digest'].lower()) for a in r['assets'] if a['state']=='uploaded'}
+          def assets(r):
+              result={}
+              for a in r['assets']:
+                  assert a['state']=='uploaded' and a['size']>0, f"Asset not uploaded: {a['name']}"
+                  assert re.fullmatch(r'sha256:[0-9a-fA-F]{64}',a.get('digest') or ''), f"Missing SHA-256: {a['name']}"
+                  assert a['name'] not in result, f"Duplicate asset: {a['name']}"
+                  result[a['name']]=(a['size'],a['digest'].lower())
+              return result
           assert assets(source)==assets(dest), 'Incomplete draft or checksum mismatch. Inspect the draft; do not publish it.'
-          for a in dest['assets']:
-              assert a['browser_download_url']==f"https://github.com/{os.environ['DEST']}/releases/download/{os.environ['TAG']}/{a['name']}"
+          assert isinstance(dest['id'],int) and dest['id']>0
+          pathlib.Path('release-id').write_text(str(dest['id']))
           pathlib.Path('draft').write_text('yes' if dest['draft'] else 'no')
+          print(f"Verified all {len(dest['assets'])} assets (size and SHA-256); draft={dest['draft']}; id={dest['id']}")
           PY
           if [[ "$(cat draft)" == yes ]]; then
-            gh release edit "$TAG" --repo "$DEST" --draft=false --latest
+            # Use the numeric release ID, not a draft download URL or a tag lookup.
+            gh api --method PATCH "repos/$DEST/releases/$(cat release-id)" -F draft=false -f make_latest=true > published.json
           fi
-          gh api "repos/$DEST/releases/latest" --jq .tag_name | grep -Fx "$TAG"
-          echo 'Legacy channel verified: v0.6.25, unchanged signed assets.'
+          # Verify that the public latest endpoint now serves the exact bridge.
+          # Allow for brief propagation delays after publication.
+          cat > verify-public.py <<'PY'
+          import json,pathlib,os,re
+          source=json.loads(pathlib.Path('source.json').read_text())
+          dest=json.loads(pathlib.Path('latest.json').read_text())
+          assert dest['id']==int(pathlib.Path('release-id').read_text()), 'Latest release ID does not match verified bridge'
+          assert dest['tag_name']==os.environ['TAG'] and not dest['draft'] and not dest['prerelease'], 'Bridge is not yet public latest'
+          expected={a['name']:(a['size'],a['digest'].lower()) for a in source['assets']}
+          actual={}
+          for a in dest['assets']:
+              assert a['state']=='uploaded' and re.fullmatch(r'sha256:[0-9a-fA-F]{64}',a.get('digest') or ''), f"Invalid asset: {a['name']}"
+              assert a['name'] not in actual, f"Duplicate asset: {a['name']}"
+              actual[a['name']]=(a['size'],a['digest'].lower())
+              url=f"https://github.com/{os.environ['DEST']}/releases/download/{os.environ['TAG']}/{a['name']}"
+              assert a['browser_download_url']==url, f"Unexpected public download URL: {a['browser_download_url']} (expected {url})"
+          assert actual==expected, 'Public asset sizes or SHA-256 do not match source'
+          print(f"Legacy channel verified: {dest['tag_name']}, {len(actual)} unchanged signed assets, canonical public download URLs.")
+          PY
+          for attempt in 1 2 3 4 5; do
+            if gh api "repos/$DEST/releases/latest" > latest.json && python3 verify-public.py; then
+              exit 0
+            fi
+            echo "Public verification attempt $attempt/5 did not pass."
+            if [[ "$attempt" != 5 ]]; then sleep 5; fi
+          done
+          echo 'Public bridge verification failed. Inspect the release and do not proceed to v0.7.0.' >&2
+          exit 1
